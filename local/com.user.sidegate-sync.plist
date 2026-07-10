@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd job for Sidegate local sync (spec section 8).
+  Install:
+    cp local/com.user.sidegate-sync.plist ~/Library/LaunchAgents/
+    launchctl load ~/Library/LaunchAgents/com.user.sidegate-sync.plist
+  If your clone is not at ~/sidegate, edit the two paths below.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.user.sidegate-sync</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-lc</string>
+    <!-- Repo location: edit SIDEGATE_DIR here if your clone is elsewhere.
+         (Keep it on the internal disk: macOS blocks launchd agents from
+         external volumes, and Chrome-loaded extensions must not vanish
+         when a drive is unplugged.) -->
+    <string>export SIDEGATE_DIR="$HOME/sidegate"; exec /bin/bash "$SIDEGATE_DIR/local/sync.sh"</string>
+  </array>
+
+  <!-- Run at login... -->
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- ...and every 24h as a fallback for always-on machines. -->
+  <key>StartInterval</key>
+  <integer>86400</integer>
+
+  <key>StandardOutPath</key>
+  <string>/tmp/sidegate-sync.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/sidegate-sync.log</string>
+</dict>
+</plist>

@@ -1,0 +1,42 @@
+# Sidegate ledger -- the single source of truth for what gets reviewed,
+# built, and served to the local machine.
+#
+# Write rules (see README "Security model"):
+#   - Humans edit: reviewer config, adding/removing entries, approving a
+#     pending_review version (bump approved_commit/approved_version and set
+#     status back to active).
+#   - The Actions bot edits: approved_version, approved_commit, status
+#     (active -> pending_review when a version is held for manual review).
+
+reviewer:
+  # Review engine: gemini-api | anthropic-api | openai-api
+  engine: gemini-api
+  # Only for openai-api: point it at any OpenAI-compatible /v1 endpoint.
+  # Works for DeepSeek, Grok (xAI), Gemini, Anthropic, proxies, ...
+  # Empty = the official OpenAI API. Set the model name to match.
+  # openai_base_url: "https://api.deepseek.com/v1"
+  # openai_model: "deepseek-chat"
+  # Optional second engine; when set, the gate takes the STRICTER of the two
+  # verdicts. "none" disables it.
+  second_opinion: none
+  notify:
+    # ntfy.sh topic for high-priority push on `fail` verdicts.
+    # Leave empty to skip ntfy pushes entirely.
+    ntfy_topic: ""
+
+extensions: []
+  # Example entry (copy, uncomment, and edit to onboard an extension):
+  #
+  # - name: ublock-origin-lite          # also the dist/<name>/ folder name
+  #   repo: uBlockOrigin/uBOL-home      # upstream GitHub repo (owner/name)
+  #   track: releases                   # releases | branch:<branch-name>
+  #   build: "npm ci && npm run build"  # empty/omitted = no build step
+  #   build_output: dist/build          # artifact dir inside the upstream repo
+  #                                     # (relative; the extension's manifest.json
+  #                                     # must sit at its root)
+  #   approved_version: ""              # set by bot after first approval
+  #   approved_commit: ""               # commit SHA anchor (never tag names)
+  #   status: active                    # active | pending_review (bot-managed)
+  #   skip: []                          # optional: version tags or commit SHAs
+  #                                     # you rejected; upstream versions listed
+  #                                     # here are never re-reviewed

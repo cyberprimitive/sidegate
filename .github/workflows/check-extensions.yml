@@ -1,0 +1,176 @@
+name: check-extensions
+
+# Spec section 5: schedule trigger + workflow_dispatch, decoupled from whether
+# the local machine is on. cron is in UTC; the time below is roughly 9am
+# Beijing time -- adjust for your own timezone.
+on:
+  schedule:
+    - cron: "0 1 * * *"
+  workflow_dispatch: {}
+
+# Just enough permissions to commit back and open issues -- nothing broader.
+permissions:
+  contents: write
+  issues: write
+
+# Only one run at a time, to avoid concurrent pushes racing each other
+# (plenty for a personal, low-frequency pipeline).
+concurrency:
+  group: sidegate-check-extensions
+  cancel-in-progress: false
+
+jobs:
+  check-and-review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout curation repo
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+
+      - name: Install tooling
+        run: |
+          set -euo pipefail
+          pip install --quiet pyyaml semgrep
+          npm install -g retire --silent
+          curl -sL "https://github.com/google/osv-scanner/releases/latest/download/osv-scanner_linux_amd64" \
+            -o /usr/local/bin/osv-scanner
+          chmod +x /usr/local/bin/osv-scanner
+
+      - name: Read reviewer config
+        id: config
+        run: |
+          set -euo pipefail
+          python3 - extensions.yaml <<'PYEOF' >> "$GITHUB_OUTPUT"
+          import sys, yaml
+          data = yaml.safe_load(open(sys.argv[1])) or {}
+          reviewer = data.get("reviewer") or {}
+          print(f"engine={reviewer.get('engine', 'gemini-api')}")
+          print(f"second_opinion={reviewer.get('second_opinion', 'none')}")
+          print(f"ntfy_topic={((reviewer.get('notify') or {}).get('ntfy_topic') or '')}")
+          print(f"openai_base_url={reviewer.get('openai_base_url') or ''}")
+          print(f"openai_model={reviewer.get('openai_model') or ''}")
+          PYEOF
+
+      - name: Check upstream
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          bash scripts/check-upstream.sh extensions.yaml versions.json work/actions.json
+          COUNT="$(python3 -c 'import json; print(len(json.load(open("work/actions.json"))))')"
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          cat work/actions.json >&2
+
+      - name: Prepare materials (build + static scan, no secrets)
+        if: steps.check.outputs.count != '0'
+        run: |
+          set -euo pipefail
+          python3 - work/actions.json <<'PYEOF' > work/entries.tsv
+          import json, sys
+          items = json.load(open(sys.argv[1]))
+          for i, it in enumerate(items):
+              print("\x1f".join([
+                  str(i), it["action"], it["name"], it["repo"], it.get("track", ""),
+                  it.get("build", ""), it.get("build_output", ""),
+                  it.get("old_commit", ""), it.get("new_commit", ""),
+                  it.get("new_version", ""), it.get("approved_version", ""),
+              ]))
+          PYEOF
+
+          while IFS=$'\x1f' read -r idx action name repo track build build_output old_commit new_commit new_version approved_version; do
+            work_dir="work/$name"
+            mkdir -p "$work_dir"
+            if [[ "$action" == "full_review" ]]; then
+              old_dist="dist/$name"
+              [[ -d "$old_dist" ]] || old_dist="-"
+              bash scripts/prepare-material.sh "$name" "$repo" "$build" "$build_output" \
+                "$old_commit" "$new_commit" "$old_dist" "$work_dir" sources
+            else
+              bash scripts/prepare-build-only.sh "$name" "$repo" "$build" "$build_output" \
+                "$new_commit" "$work_dir" sources
+            fi
+          done < work/entries.tsv
+
+      - name: Run primary review engine
+        if: steps.check.outputs.count != '0'
+        env:
+          ENGINE: ${{ steps.config.outputs.engine }}
+          OPENAI_API_KEY: ${{ steps.config.outputs.engine == 'openai-api' && secrets.OPENAI_API_KEY || '' }}
+          OPENAI_BASE_URL: ${{ steps.config.outputs.engine == 'openai-api' && steps.config.outputs.openai_base_url || '' }}
+          OPENAI_MODEL: ${{ steps.config.outputs.engine == 'openai-api' && steps.config.outputs.openai_model || '' }}
+          ANTHROPIC_API_KEY: ${{ steps.config.outputs.engine == 'anthropic-api' && secrets.ANTHROPIC_API_KEY || '' }}
+          GEMINI_API_KEY: ${{ steps.config.outputs.engine == 'gemini-api' && secrets.GEMINI_API_KEY || '' }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import json; items=json.load(open("work/actions.json")); print("\n".join(it["name"] for it in items if it["action"]=="full_review"))' > work/full_review_names.txt || true
+          while IFS= read -r name; do
+            [[ -z "$name" ]] && continue
+            echo "::group::primary review: $name"
+            bash "scripts/review/${ENGINE}.sh" "work/$name/material"
+            echo "::endgroup::"
+          done < work/full_review_names.txt
+
+      - name: Run second-opinion review engine
+        if: steps.check.outputs.count != '0' && steps.config.outputs.second_opinion != 'none'
+        env:
+          ENGINE: ${{ steps.config.outputs.second_opinion }}
+          OPENAI_API_KEY: ${{ steps.config.outputs.second_opinion == 'openai-api' && secrets.OPENAI_API_KEY || '' }}
+          OPENAI_BASE_URL: ${{ steps.config.outputs.second_opinion == 'openai-api' && steps.config.outputs.openai_base_url || '' }}
+          OPENAI_MODEL: ${{ steps.config.outputs.second_opinion == 'openai-api' && steps.config.outputs.openai_model || '' }}
+          ANTHROPIC_API_KEY: ${{ steps.config.outputs.second_opinion == 'anthropic-api' && secrets.ANTHROPIC_API_KEY || '' }}
+          GEMINI_API_KEY: ${{ steps.config.outputs.second_opinion == 'gemini-api' && secrets.GEMINI_API_KEY || '' }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r name; do
+            [[ -z "$name" ]] && continue
+            cp -r "work/$name/material" "work/$name/material-second"
+            echo "::group::second opinion: $name"
+            bash "scripts/review/${ENGINE}.sh" "work/$name/material-second"
+            echo "::endgroup::"
+          done < work/full_review_names.txt
+
+      - name: Gate decisions (land / open Issue, no secrets)
+        if: steps.check.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          while IFS=$'\x1f' read -r idx action name repo track build build_output old_commit new_commit new_version approved_version; do
+            if [[ "$action" == "full_review" ]]; then
+              second_verdict="-"
+              [[ -f "work/$name/material-second/verdict.json" ]] && second_verdict="work/$name/material-second/verdict.json"
+              bash scripts/gate.sh full-review extensions.yaml versions.json "$name" "$new_commit" "$new_version" \
+                "work/$name/material/perm-diff.json" "work/$name/material/verdict.json" \
+                "work/$name/staged" reports "$second_verdict"
+            else
+              bash scripts/gate.sh build-only extensions.yaml versions.json "$name" "$new_commit" "$approved_version" \
+                "work/$name/staged"
+            fi
+          done < work/entries.tsv
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name "sidegate-bot"
+          git config user.email "sidegate-bot@users.noreply.github.com"
+          git add dist/ reports/ versions.json extensions.yaml
+          if git diff --cached --quiet; then
+            echo "no changes, exiting quietly"
+          else
+            git commit -m "sidegate: automated check $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi

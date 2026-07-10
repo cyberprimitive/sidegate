@@ -1,0 +1,12 @@
+# Scratch space used at CI runtime to clone upstream repos and stage build
+# output + review material. Not committed (see repo layout in the spec).
+/sources/
+/work/
+
+# Python bytecode cache
+__pycache__/
+*.pyc
+
+# Common local junk
+.DS_Store
+*.log
